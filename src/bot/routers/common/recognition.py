@@ -119,6 +119,7 @@ async def _video_to_audio(data: bytes, filename: str) -> bytes | None:
                 await process.wait()
                 system_logger.warning("[RECOGNITION] ffmpeg timed out")
                 return None
+
             return target.read_bytes()
     except (OSError, FileNotFoundError) as exc:
         system_logger.warning(f"[RECOGNITION] video audio extraction failed | error={exc}")
@@ -139,6 +140,7 @@ message: Message,
     if not settings_service.is_enabled(user, "recognize"):
         await message.answer(texts["disabled"])
         return
+
     if not audd.configured:
         await message.answer(texts["not_configured"])
         return
@@ -178,8 +180,9 @@ message: Message,
         return
 
     if is_video:
-        media = _video_to_audio(media, filename) or "b"
+        media = await _video_to_audio(media, filename)
         filename = "video-audio.mp3"
+
     if not media or len(media) > MAX_AUDIO_BYTES:
         await progress.edit_text(texts["file_error"] if not media else texts["too_large"])
         return
@@ -189,16 +192,18 @@ message: Message,
     if status == "error":
         await progress.edit_text(texts["service_error"])
         return
+
     if not matches:
         await progress.edit_text(texts["not_found"])
         return
 
     match = matches[0]
     query = f"{match.artist} {match.title}"
+
     escaped_artist = escape(match.artist)
     escaped_title = escape(match.title)
+
     tracks = await search_service.search(query)
-    search_service.remember(user.telegram_id, query, tracks)
 
     if not tracks:
         await progress.edit_text(
@@ -209,7 +214,17 @@ message: Message,
         )
         return
 
+    search_id = search_service.remember(query, tracks)
+
     await progress.edit_text(
-        texts["recognized"].format(artist=escaped_artist, title=escaped_title),
-        reply_markup=search_keyboard(tracks[:PER_PAGE], page=0, total=len(tracks))
+        texts["recognized"].format(
+            artist=escaped_artist,
+            title=escaped_title
+        ),
+        reply_markup=search_keyboard(
+            tracks[:PER_PAGE],
+            page=0,
+            total=len(tracks),
+            search_id=search_id
+        )
     )
