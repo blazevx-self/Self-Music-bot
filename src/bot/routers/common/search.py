@@ -4,7 +4,6 @@ from contextlib import suppress
 from aiogram import F, Router
 from aiogram.types import CallbackQuery, Message
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.enums import ChatType
 
 from dependency_injector.wiring import Provide, inject
 
@@ -19,60 +18,79 @@ from src.services.common.downloader import DownloaderService
 from src.services.common.track_cache import TrackFileCache
 
 from src.bot.keyboards.search import search_keyboard
-from src.bot.utils import parse_callback_id, send_track_to_chat
+from src.bot.utils import send_track_to_chat
 
 router = Router()
 
-@router.message(F.chat.type == ChatType.PRIVATE, F.text, ~F.text.startswith("/"))
+@router.message(F.text.regexp(r"(?i)^песня(?:\s|$)"))
 @inject
 async def search_text(
     message: Message,
-    user: UserData,
     search_service: SearchService = Provide[Container.search_service],
 ):
+    parts = message.text.strip().split(maxsplit=1)
+
+    if len(parts) < 2:
+        await message.answer("Напиши название после слова <b>«песня».</b>")
+        return
+
+    query = parts[1].strip()
+
     texts = cfg["message"]["search"]
     status = await message.answer(texts["looking"])
 
-    tracks = await search_service.search(message.text)
-    search_service.remember(user.telegram_id, message.text, tracks)
+    tracks = await search_service.search(query)
 
     if not tracks:
         await status.edit_text(texts["empty"])
         return
 
+    search_id = search_service.remember(query, tracks)
     chunk = tracks[:PER_PAGE]
 
     await status.edit_text(
-        texts["title"].format(query=escape(message.text)),
-        reply_markup=search_keyboard(chunk, page=0, total=len(tracks))
+        texts["title"].format(query=escape(query)),
+        reply_markup=search_keyboard(
+            chunk,
+            page=0,
+            total=len(tracks),
+            search_id=search_id
+        )
     )
 
 @router.callback_query(F.data.startswith("srch:"))
 @inject
 async def send_track(
     callback: CallbackQuery,
-    user: UserData,
     search_service: SearchService = Provide[Container.search_service],
     downloader: DownloaderService = Provide[Container.downloader_service],
     file_cache: TrackFileCache = Provide[Container.file_cache]
 ):
-    source_id = parse_callback_id(callback.data)
+    parts = callback.data.split(":")
 
-    if source_id is None:
+    if len(parts) != 3 or not parts[1]:
+        await callback.answer(
+            "Этот поиск устарел. Напиши название песни заново 🎵",
+            show_alert=True
+        )
+        return
+
+    search_id = parts[1]
+
+    try:
+        source_id = int(parts[2])
+    except ValueError:
         await callback.answer()
         return
 
-    track = search_service.get_remembered(user.telegram_id, source_id)
+    track = search_service.get_remembered(search_id, source_id)
 
     if track is None:
         with suppress(TelegramBadRequest):
-            await callback.answer("😔 Трек не найден, поищи ещё раз.", show_alert=True)
-
-        if callback.message:
-            await callback.message.reply(
-                "Этот поиск устарел. Напиши название песни заново 🎵"
+            await callback.answer(
+                "😔 Поиск устарел или трек не найден, поищи ещё раз.",
+                show_alert=True
             )
-
         return
 
     await send_track_to_chat(callback, track, downloader, file_cache)
@@ -88,22 +106,54 @@ async def search_page(
     user: UserData,
     search_service: SearchService = Provide[Container.search_service],
 ):
-    await callback.answer()
+    parts = callback.data.split(":")
 
-    page = parse_callback_id(callback.data)
+    if len(parts) != 3 or not parts[1]:
+        await callback.answer(
+            "Этот поиск устарел. Напиши название песни заново 🎵",
+            show_alert=True
+        )
+        return
 
-    if page is None:
+    search_id = parts[1]
+    value = parts[2]
+
+    if value == "noop":
         await callback.answer()
         return
 
-    query, chunk, total = search_service.page(user.telegram_id, page, PER_PAGE)
-
-    if not chunk:
+    try:
+        page = int(value)
+    except ValueError:
+        await callback.answer()
         return
 
-    texts = cfg["message"]["search"]
+    result = search_service.page(search_id, page, PER_PAGE)
 
-    await callback.message.edit_text(
-        texts["title"].format(query=escape(query)),
-        reply_markup=search_keyboard(chunk, page=page, total=total)
-    )
+    if result is None:
+        await callback.answer(
+            "Этот поиск устарел. Напиши название песни заново 🎵",
+            show_alert=True
+        )
+        return
+
+    query, chunk, total = result
+
+    if not chunk:
+        await callback.answer()
+        return
+
+    await callback.answer()
+
+    if callback.message:
+        await callback.message.edit_text(
+            cfg["message"]["search"]["title"].format(
+                query=escape(query)
+            ),
+            reply_markup=search_keyboard(
+                chunk,
+                page=page,
+                total=total,
+                search_id=search_id
+            )
+        )

@@ -1,3 +1,4 @@
+from secrets import token_urlsafe
 from cachetools import TTLCache
 
 from src.services.external.deezer import DeezerClient
@@ -6,24 +7,41 @@ from src.types.data.track import TrackData
 class SearchService:
     def __init__(self, deezer: DeezerClient) -> None:
         self.deezer = deezer
-        self._last: TTLCache = TTLCache(maxsize=1000, ttl=3600)
+        self._searches: TTLCache = TTLCache(maxsize=1000, ttl=3600)
 
-    def remember(self, user_id: int, query: str, tracks: list[TrackData]) -> None:
-        self._last[user_id] = {
+    def remember(self, query: str, tracks: list[TrackData]) -> str:
+        search_id = token_urlsafe(6)
+
+        while search_id in self._searches:
+            search_id = token_urlsafe(6)
+
+        self._searches[search_id] = {
             "query": query,
             "tracks": tracks,
             "by_id": {t.source_id: t for t in tracks}
         }
 
-    def page(self, user_id: int, page: int, per_page: int = 10):
-        entry = self._last.get(user_id) or {"query": "", "tracks": []}
+        return search_id
+
+    def page(
+        self,
+        search_id: str,
+        page: int,
+        per_page: int = 10
+    ) -> tuple[str, list[TrackData], int] | None:
+        entry = self._searches.get(search_id)
+
+        if entry is None or page < 0:
+            return None
+
         tracks = entry["tracks"]
         start = page * per_page
-        chunk = tracks[start: start + per_page]
+        chunk = tracks[start:start + per_page]
+
         return entry["query"], chunk, len(tracks)
 
-    def get_remembered(self, user_id: int, source_id: int) -> TrackData | None:
-        entry = self._last.get(user_id)
+    def get_remembered(self, search_id: str, source_id: int) -> TrackData | None:
+        entry = self._searches.get(search_id)
 
         if entry is None:
             return None
