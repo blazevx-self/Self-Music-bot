@@ -10,7 +10,6 @@ from src.utils.logger import system_logger
 
 # Лимит Telegram Bot API на отправку файлов (около 50 МБ)
 MAX_FILE_SIZE = 49 * 1024 * 1024
-DOWNLOAD_TIMEOUT = 90
 MAX_DURATION_DIFF = 15
 
 class _YtdlpLogger:
@@ -58,8 +57,7 @@ class DownloaderService:
             "concurrent_fragment_downloads": 8,
             "buffersize": 1024 * 32,
             "source_address": "0.0.0.0",
-            "proxy": settings.YTDLP_PROXY or None,
-            "extractor_args": {"youtube": {"player_client": ["mweb", "android", "web"]}},
+            "proxy": settings.YTDLP_PROXY or None
         }
 
         if has_ffmpeg:
@@ -87,18 +85,47 @@ class DownloaderService:
                             continue
 
                         try:
-                            info: Any = ydl.extract_info(url, download=True)
-                        except Exception: # DRM / 403 / битая запись — следующая
+                            info: Any = ydl.extract_info(url, download=False)
+
+                            if not info:
+                                continue
+
+                            duration = info.get("duration") or 0
+
+                            if (
+                                expected_duration_sec
+                                and duration
+                                and abs(duration - expected_duration_sec) > MAX_DURATION_DIFF
+                            ):
+                                system_logger.warning(
+                                    f"[DOWNLOAD] Result missing: {url} | "
+                                    f"duration={duration}s | "
+                                    f"expected={expected_duration_sec}s"
+                                )
+                                continue
+
+                            info = ydl.extract_info(url, download=True)
+
+                        except Exception as exc: # DRM / 403 / битая запись — следующая
+                            system_logger.warning(
+                                f"[DOWNLOAD] Failed to process {url}: {exc}"
+                            )
                             continue
 
                         if not info:
                             continue
 
-                        dur = info.get("duration") or 0
+                        duration = info.get("duration") or 0
 
-                        if expected_duration_sec and dur and abs(dur - expected_duration_sec) > MAX_DURATION_DIFF:
+                        if (
+                            expected_duration_sec
+                            and duration
+                            and abs(duration - expected_duration_sec) > MAX_DURATION_DIFF
+                        ):
                             system_logger.warning(
-                                f"[DOWNLOAD] skip {url} | duration={dur}s != expected={expected_duration_sec}s (превью?)"
+                                f"[DOWNLOAD] Result missed after upload: {url} | "
+                                f"duration={duration}s | "
+                                f"expected={expected_duration_sec}s"
                             )
                             continue
 
@@ -109,15 +136,10 @@ class DownloaderService:
 
         try:
             async with self._semaphore:
-                return await asyncio.wait_for(
-                    asyncio.to_thread(_download),
-                    timeout=DOWNLOAD_TIMEOUT
-                )
-        except asyncio.TimeoutError:
-            system_logger.error(f"[DOWNLOAD] Timeout {DOWNLOAD_TIMEOUT}s for «{query}»")
-            return None
-        except Exception as e:
-            system_logger.error(f"[DOWNLOAD] Error yt-dlp for «{query}»: {e}")
+                return await asyncio.to_thread(_download)
+
+        except Exception as exc:
+            system_logger.error(f"[DOWNLOAD] Error yt-dlp for «{query}»: {exc}")
             return None
 
     @staticmethod
